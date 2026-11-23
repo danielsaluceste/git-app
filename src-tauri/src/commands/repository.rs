@@ -1713,28 +1713,23 @@ fn undo_last_operation_impl(
 pub async fn get_repository_staged_diff(path: String) -> Result<String, String> {
     ensure_repository(&path)?;
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let changed_files = run_git_with_timeout(
+            &path,
+            &["diff", "--cached", "--name-status"],
+            GIT_DIFF_TIMEOUT,
+        )?;
+        if changed_files.trim().is_empty() {
+            return Ok(String::new());
+        }
 
-    let changed_files = run_git_with_timeout(
-        &path,
-        &["diff", "--cached", "--name-status"],
-        GIT_DIFF_TIMEOUT,
-    )?;
-    let staged_file_count = changed_files
-        .lines()
-        .filter(|line| !line.is_empty())
-        .count();
-    let context = if staged_file_count > 8 {
         let summary = run_git_with_timeout(
             &path,
             &["diff", "--cached", "--stat", "--no-renames"],
             GIT_DIFF_TIMEOUT,
-        )?;
-        let areas = summarize_changed_areas(&changed_files);
-        format!(
-            "ALTERACAO AMPLA: {staged_file_count} arquivos staged.\nAREAS AFETADAS: {areas}\n\nLista completa de arquivos e status:\n{changed_files}\n\nResumo das alteracoes por arquivo:\n{summary}\n\nPara esta alteracao ampla, considere todas as areas e nao um arquivo individual."
         )
-    } else {
-        let diff = run_git_with_timeout(
+        .unwrap_or_default();
+
+        let raw_diff = run_git_with_timeout(
             &path,
             &[
                 "diff",
@@ -1744,22 +1739,10 @@ pub async fn get_repository_staged_diff(path: String) -> Result<String, String> 
                 "--unified=0",
             ],
             GIT_DIFF_TIMEOUT,
-        )?;
-        format!(
-            "Arquivos staged e seus status:\n{changed_files}\n\nDetalhes das alteracoes:\n{diff}"
         )
-    };
-    // O modelo local e pequeno. Manter o contexto compacto evita exceder a
-    // janela de tokens quando muitos arquivos sao preparados de uma vez.
-    let max_chars = 10_000;
+        .unwrap_or_default();
 
-    if context.chars().count() <= max_chars {
-        return Ok(context);
-    }
-
-    let mut truncated: String = context.chars().take(max_chars).collect();
-    truncated.push_str("\n\n[Diff truncado para gerar a mensagem do commit]");
-    Ok(truncated)
+        Ok(build_staged_ai_context(&changed_files, &summary, &raw_diff))
     })
     .await
     .map_err(|error| format!("Falha ao preparar as alterações para a IA: {error}"))?;
@@ -2228,9 +2211,94 @@ pub fn get_stash_file_diff(
     Ok(truncated)
 }
 
-fn summarize_changed_areas(changed_files: &str) -> String {
-    const GENERIC_DIRECTORIES: [&str; 18] = [
+struct StagedFileDiff {
+    path: String,
+    priority: u8,
+    original_index: usize,
+    highlights: Vec<String>,
+    compact_diff: String,
+}
+
+fn build_staged_ai_context(changed_files: &str, stat_summary: &str, raw_diff: &str) -> String {
+    let staged_lines: Vec<&str> = changed_files
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    if staged_lines.is_empty() && raw_diff.trim().is_empty() {
+        return String::new();
+    }
+
+    let suggested_scope = suggest_commit_scope(&staged_lines);
+    let mut header = format!(
+        "Total de arquivos staged: {}\nEscopo sugerido: {}\n\nArquivos alterados (status e caminho):\n{}",
+        staged_lines.len(),
+        suggested_scope,
+        staged_lines.join("\n"),
+    );
+
+    let trimmed_stat = stat_summary.trim();
+    if !trimmed_stat.is_empty() {
+        header.push_str("\n\nEstatísticas das alterações:\n");
+        header.push_str(trimmed_stat);
+    }
+
+    let mut parsed_files = parse_staged_file_diffs(raw_diff);
+    if parsed_files.is_empty() {
+        return header;
+    }
+
+    let total_diff_budget: usize = 8_500;
+    let max_files_with_excerpts: usize = 20;
+
+    parsed_files.sort_by_key(|file| (file.priority, file.original_index));
+    if parsed_files.len() > max_files_with_excerpts {
+        parsed_files.truncate(max_files_with_excerpts);
+    }
+
+    if parsed_files.len() > 1 {
+        let mut overview_items = Vec::with_capacity(parsed_files.len());
+        for (idx, file) in parsed_files.iter().enumerate() {
+            let summary_detail = if file.highlights.is_empty() {
+                "alterações de implementação".to_string()
+            } else {
+                file.highlights.join(" | ")
+            };
+            overview_items.push(format!("{}. {} -> {}", idx + 1, file.path, summary_detail));
+        }
+        header.push_str(&format!(
+            "\n\nMAPA DAS {} MODIFICAÇÕES (todas relevantes devem ser contempladas no resumo do commit):\n{}",
+            overview_items.len(),
+            overview_items.join("\n"),
+        ));
+    }
+
+    let allocations = allocate_diff_budgets(&parsed_files, total_diff_budget);
+    let mut excerpts = Vec::with_capacity(parsed_files.len());
+
+    for (file, budget) in parsed_files.into_iter().zip(allocations.into_iter()) {
+        if budget == 0 || file.compact_diff.is_empty() {
+            continue;
+        }
+        let excerpt = truncate_multiline_to_budget(&file.compact_diff, budget);
+        if !excerpt.is_empty() {
+            excerpts.push(format!("### {}\n{}", file.path, excerpt));
+        }
+    }
+
+    if !excerpts.is_empty() {
+        header.push_str("\n\nTrechos principais de código alterado por arquivo:\n");
+        header.push_str(&excerpts.join("\n\n"));
+    }
+
+    header
+}
+
+fn suggest_commit_scope(staged_lines: &[&str]) -> String {
+    const GENERIC_PARTS: [&str; 22] = [
         "src",
+        "src-tauri",
         "app",
         "lib",
         "libs",
@@ -2244,44 +2312,392 @@ fn summarize_changed_areas(changed_files: &str) -> String {
         "models",
         "utils",
         "features",
+        "commands",
+        "workers",
+        "layout",
         "test",
         "tests",
         "spec",
         "__tests__",
     ];
-    let mut areas = Vec::new();
 
-    for line in changed_files.lines() {
-        let path = line
-            .split_once('\t')
-            .map(|(_, path)| path)
+    let mut counts: Vec<(String, usize)> = Vec::new();
+
+    for line in staged_lines {
+        let raw_path = line
+            .split('\t')
+            .last()
             .unwrap_or(line)
-            .replace('\\', "/")
-            .to_ascii_lowercase();
+            .replace('\\', "/");
+        let lowered = raw_path.to_ascii_lowercase();
 
-        let is_root_config = !path.contains('/')
-            && (path.ends_with(".json") || path.ends_with(".lock") || path.ends_with(".toml"));
-        let area = if is_root_config {
-            "configuracao".to_string()
+        if is_noisy_diff_file(&lowered) {
+            continue;
+        }
+
+        let parts: Vec<&str> = lowered.split('/').filter(|part| !part.is_empty()).collect();
+        let candidate = if parts.len() <= 1 {
+            let file_name = parts.first().copied().unwrap_or("config");
+            if file_name.ends_with(".json")
+                || file_name.ends_with(".toml")
+                || file_name.ends_with(".yaml")
+                || file_name.ends_with(".yml")
+            {
+                "config".to_string()
+            } else {
+                file_name
+                    .split('.')
+                    .next()
+                    .unwrap_or("app")
+                    .to_string()
+            }
         } else {
-            let candidate = path
-                .split('/')
-                .find(|part| !GENERIC_DIRECTORIES.contains(part))
-                .unwrap_or("aplicacao");
-            let candidate = candidate
-                .split('.')
-                .next()
-                .unwrap_or(candidate)
-                .replace(['-', '_'], " ");
-            candidate.trim().to_string()
+            let dir_parts = &parts[..parts.len() - 1];
+            let meaningful_dir = dir_parts
+                .iter()
+                .copied()
+                .find(|part| !GENERIC_PARTS.contains(part));
+            if let Some(dir) = meaningful_dir {
+                dir.to_string()
+            } else {
+                let file_stem = parts
+                    .last()
+                    .copied()
+                    .unwrap_or("app")
+                    .split('.')
+                    .next()
+                    .unwrap_or("app");
+                file_stem.to_string()
+            }
         };
 
-        if !area.is_empty() && !areas.contains(&area) {
-            areas.push(area);
+        let normalized = candidate.trim_matches(['-', '_']).to_string();
+        if normalized.is_empty() {
+            continue;
+        }
+
+        if let Some(entry) = counts.iter_mut().find(|(name, _)| name == &normalized) {
+            entry.1 += 1;
+        } else {
+            counts.push((normalized, 1));
         }
     }
 
-    areas.join(", ")
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    let top_scopes: Vec<String> = counts
+        .into_iter()
+        .take(3)
+        .map(|(scope, _)| scope)
+        .collect();
+    if top_scopes.is_empty() {
+        "app".to_string()
+    } else {
+        top_scopes.join(", ")
+    }
+}
+
+fn parse_staged_file_diffs(raw_diff: &str) -> Vec<StagedFileDiff> {
+    let mut files = Vec::new();
+    let mut current_path: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    for line in raw_diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(path) = current_path.take() {
+                if let Some(parsed) = build_staged_file_diff(path, &current_lines, files.len()) {
+                    files.push(parsed);
+                }
+                current_lines.clear();
+            }
+            current_path = extract_diff_header_path(rest);
+        } else if current_path.is_some() {
+            current_lines.push(line);
+        }
+    }
+
+    if let Some(path) = current_path.take() {
+        if let Some(parsed) = build_staged_file_diff(path, &current_lines, files.len()) {
+            files.push(parsed);
+        }
+    }
+
+    files
+}
+
+fn extract_diff_header_path(diff_git_rest: &str) -> Option<String> {
+    if let Some((_, b_part)) = diff_git_rest.rsplit_once(" b/") {
+        let trimmed = b_part.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let fallback = diff_git_rest
+        .split_whitespace()
+        .last()?
+        .trim_matches('"')
+        .strip_prefix("b/")
+        .unwrap_or_else(|| diff_git_rest.split_whitespace().last().unwrap_or(""));
+    if fallback.is_empty() {
+        None
+    } else {
+        Some(fallback.to_string())
+    }
+}
+
+fn build_staged_file_diff(
+    path: String,
+    lines: &[&str],
+    original_index: usize,
+) -> Option<StagedFileDiff> {
+    let lowered = path.replace('\\', "/").to_ascii_lowercase();
+    if is_noisy_diff_file(&lowered) {
+        return None;
+    }
+
+    let priority = file_diff_priority(&lowered);
+    let mut substantive_lines: Vec<String> = Vec::new();
+    let mut import_lines: Vec<String> = Vec::new();
+    let mut highlights: Vec<String> = Vec::new();
+
+    for &line in lines {
+        if line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("new file mode")
+            || line.starts_with("deleted file mode")
+            || line.starts_with("old mode")
+            || line.starts_with("new mode")
+            || line.starts_with("similarity index")
+            || line.starts_with("rename from")
+            || line.starts_with("rename to")
+            || line.starts_with("\\ No newline")
+        {
+            continue;
+        }
+
+        if line.starts_with("Binary files ") {
+            substantive_lines.push("[arquivo binário alterado]".to_string());
+            continue;
+        }
+
+        if let Some(after_first) = line.strip_prefix("@@") {
+            if let Some((_, context)) = after_first.split_once("@@") {
+                let trimmed_ctx = context.trim();
+                if !trimmed_ctx.is_empty() {
+                    let short_ctx = truncate_single_line(trimmed_ctx, 90);
+                    if highlights.len() < 4 && !highlights.contains(&short_ctx) {
+                        highlights.push(short_ctx);
+                    }
+                    substantive_lines.push(format!("@ {}", truncate_single_line(trimmed_ctx, 120)));
+                }
+            }
+            continue;
+        }
+
+        if !(line.starts_with('+') || line.starts_with('-')) {
+            continue;
+        }
+
+        let sign = &line[..1];
+        let body = line[1..].trim();
+        if is_trivial_diff_line(body) {
+            continue;
+        }
+
+        let formatted = format!("{sign}{}", truncate_single_line(body, 140));
+        if is_import_line(body) {
+            if import_lines.len() < 3 {
+                import_lines.push(formatted);
+            }
+        } else {
+            if highlights.len() < 4 && sign == "+" {
+                let preview = truncate_single_line(body, 80);
+                if !highlights.contains(&preview) {
+                    highlights.push(preview);
+                }
+            }
+            substantive_lines.push(formatted);
+        }
+    }
+
+    let chosen_lines = if substantive_lines.is_empty() {
+        import_lines
+    } else {
+        substantive_lines
+    };
+
+    if chosen_lines.is_empty() {
+        return None;
+    }
+
+    Some(StagedFileDiff {
+        path,
+        priority,
+        original_index,
+        highlights,
+        compact_diff: chosen_lines.join("\n"),
+    })
+}
+
+fn is_noisy_diff_file(lowered_path: &str) -> bool {
+    let file_name = lowered_path.rsplit('/').next().unwrap_or(lowered_path);
+    matches!(
+        file_name,
+        "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lockb"
+            | "bun.lock"
+            | "cargo.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "poetry.lock"
+            | "uv.lock"
+    ) || file_name.ends_with(".min.js")
+        || file_name.ends_with(".min.css")
+        || file_name.ends_with(".map")
+        || file_name.ends_with(".snap")
+        || file_name.ends_with(".lock")
+}
+
+fn file_diff_priority(lowered_path: &str) -> u8 {
+    let is_test = lowered_path.contains(".spec.")
+        || lowered_path.contains(".test.")
+        || lowered_path.contains("/tests/")
+        || lowered_path.contains("/__tests__/");
+    if is_test {
+        return 2;
+    }
+
+    let ext = lowered_path.rsplit('.').next().unwrap_or("");
+    match ext {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "kt" | "cs" | "php"
+        | "rb" | "swift" | "c" | "cpp" | "h" | "vue" | "svelte" => 0,
+        "html" | "sql" | "graphql" | "proto" => 1,
+        "json" | "toml" | "yaml" | "yml" => 2,
+        _ => 3,
+    }
+}
+
+fn is_trivial_diff_line(trimmed_body: &str) -> bool {
+    if trimmed_body.is_empty() {
+        return true;
+    }
+    if trimmed_body.starts_with("//")
+        || trimmed_body.starts_with("/*")
+        || trimmed_body.starts_with('*')
+    {
+        return true;
+    }
+    matches!(
+        trimmed_body,
+        "{" | "}" | "};" | "}," | "(" | ")" | ");" | ")," | "[" | "]" | "];" | ";"
+    )
+}
+
+fn is_import_line(trimmed_body: &str) -> bool {
+    trimmed_body.starts_with("import ")
+        || trimmed_body.starts_with("use ")
+        || trimmed_body.starts_with("from ")
+        || trimmed_body.starts_with("#include ")
+}
+
+fn truncate_single_line(line: &str, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let mut out: String = line.chars().take(max_chars).collect();
+    out.push_str("...");
+    out
+}
+
+fn allocate_diff_budgets(files: &[StagedFileDiff], total_budget: usize) -> Vec<usize> {
+    let n = files.len();
+    if n == 0 || total_budget == 0 {
+        return Vec::new();
+    }
+
+    // Quando há múltiplos arquivos modificados, limita o tamanho máximo de cada
+    // arquivo individualmente para evitar que o primeiro arquivo grande domine
+    // o prompt e faça o modelo local falar apenas dele.
+    let max_per_file = if n == 1 {
+        total_budget
+    } else if n <= 4 {
+        900
+    } else {
+        650
+    };
+
+    let lengths: Vec<usize> = files
+        .iter()
+        .map(|file| file.compact_diff.chars().count().min(max_per_file))
+        .collect();
+    let total_needed: usize = lengths.iter().sum();
+    if total_needed <= total_budget {
+        return lengths;
+    }
+
+    // Water-filling: arquivos menores que a cota justa recebem o tamanho exato
+    // e o orçamento restante é redistribuído entre os arquivos maiores.
+    let mut budgets = vec![0usize; n];
+    let mut settled = vec![false; n];
+    let mut remaining_budget = total_budget;
+    let mut remaining_files = n;
+
+    loop {
+        if remaining_files == 0 {
+            break;
+        }
+        let share = (remaining_budget / remaining_files).max(200);
+        let mut any_settled = false;
+
+        for i in 0..n {
+            if !settled[i] && lengths[i] <= share {
+                budgets[i] = lengths[i];
+                settled[i] = true;
+                remaining_budget = remaining_budget.saturating_sub(lengths[i]);
+                remaining_files -= 1;
+                any_settled = true;
+            }
+        }
+
+        if !any_settled {
+            let final_share = (remaining_budget / remaining_files).max(200);
+            for i in 0..n {
+                if !settled[i] {
+                    budgets[i] = final_share.min(lengths[i]);
+                }
+            }
+            break;
+        }
+    }
+
+    budgets
+}
+
+fn truncate_multiline_to_budget(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+
+    let mut out = String::new();
+    for line in text.lines() {
+        let line_len = line.chars().count();
+        let sep_len = usize::from(!out.is_empty());
+        if out.chars().count() + sep_len + line_len > max_chars {
+            if out.is_empty() {
+                out.push_str(&truncate_single_line(line, max_chars));
+            }
+            out.push_str("\n[...trecho omitido]");
+            return out;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+
+    out
 }
 
 #[tauri::command]
@@ -4481,5 +4897,45 @@ mod undo_tests {
         assert!(!is_undoable_action("checkout: moving from main to feature"));
         assert!(!is_undoable_action("pull: Fast-forward"));
         assert!(!is_undoable_action("reset: moving to HEAD~1"));
+    }
+}
+
+#[cfg(test)]
+mod staged_ai_context_tests {
+    use super::*;
+
+    #[test]
+    fn build_staged_ai_context_inclui_trechos_de_codigo_mesmo_com_muitos_arquivos() {
+        let changed_files = (1..=10)
+            .map(|i| format!("M\tsrc/app/features/ged/service_{i}.ts"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stat = " 10 files changed, 40 insertions(+)";
+        let raw_diff = "\
+diff --git a/package-lock.json b/package-lock.json
+index 1111111..2222222 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,2 +1,2 @@
+-\"version\": \"1.0.0\"
++\"version\": \"1.0.1\"
+diff --git a/src/app/features/ged/service_1.ts b/src/app/features/ged/service_1.ts
+index 1111111..2222222 100644
+--- a/src/app/features/ged/service_1.ts
++++ b/src/app/features/ged/service_1.ts
+@@ -10,0 +11,3 @@ export class GedExportService {
++  import { HttpClient } from '@angular/common/http';
++  exportarDocumentoPdf(id: string) {
++    return this.http.post(`/api/ged/${id}/export`, {});
++  }
+";
+
+        let context = build_staged_ai_context(&changed_files, stat, raw_diff);
+
+        assert!(context.contains("Escopo sugerido: ged"));
+        assert!(context.contains("### src/app/features/ged/service_1.ts"));
+        assert!(context.contains("@ export class GedExportService {"));
+        assert!(context.contains("+exportarDocumentoPdf(id: string) {"));
+        assert!(!context.contains("### package-lock.json"));
     }
 }

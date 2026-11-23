@@ -12,6 +12,13 @@ import { SettingsService } from "./settings.service";
 import { TranslationService } from "./translation.service";
 import { WebGpuSupportService } from "./webgpu-support.service";
 
+interface ModificationGroup {
+  scope: string;
+  label: string;
+  files: string[];
+  excerpt: string;
+}
+
 @Injectable({ providedIn: "root" })
 export class CommitAiService {
   private readonly settingsService = inject(SettingsService);
@@ -97,22 +104,24 @@ export class CommitAiService {
 
     const engine = await this.loadModel();
     this.isGenerating.set(true);
+    const isEnglish = this.settingsService.language() === "en";
+    const groups = this.extractModificationGroups(diff);
+    const hasMultipleChanges = groups.length > 1;
 
     try {
       const response = await engine.chat.completions.create({
         messages: [
           {
             role: "system",
-            content:
-              "Você é um especialista em Git. Analise o conjunto inteiro de arquivos e mudanças, não apenas o primeiro arquivo listado. Gere somente uma mensagem de commit específica, em uma única linha e em português. Use o formato Conventional Commits: tipo(escopo): verbo no imperativo + mudança concreta. Tipos permitidos: feat, fix, refactor, docs, test, chore, build, ci, perf ou style. Use nomes reais da funcionalidade, tela, comando, evento ou comportamento alterado. Nunca invente o motivo e nunca use frases vagas como 'melhora a UI', 'melhorias no layout', 'atualiza arquivos' ou 'diversos ajustes'. Não mencione arquivo, caminho ou apenas uma área. Quando aparecer 'ALTERACAO AMPLA', use pelo menos duas áreas da linha 'AREAS AFETADAS' e gere um resumo abrangente da mudança principal. Ignore arquivos de configuração secundários. Não use aspas, markdown ou explicações.",
+            content: this.buildSystemPrompt(isEnglish, hasMultipleChanges),
           },
           {
             role: "user",
-            content: `Analise cuidadosamente estas alterações staged e descreva o objetivo do conjunto. Não gere uma mensagem baseada somente no primeiro arquivo ou em uma única área. Se houver muitos arquivos, use pelo menos duas áreas afetadas e produza uma mensagem que represente a mudança principal do projeto. Ignore arquivos secundários quando houver uma funcionalidade maior. Se for uma configuração isolada, cite a configuração alterada.\n\n--- CONTEXTO DAS ALTERAÇÕES ---\n${diff}\n--- FIM DO CONTEXTO ---`,
+            content: this.buildUserPrompt(diff, groups, isEnglish),
           },
         ],
         temperature: 0.1,
-        max_tokens: 60,
+        max_tokens: hasMultipleChanges ? 180 : 95,
       });
 
       const content = response.choices[0]?.message.content?.trim();
@@ -120,8 +129,7 @@ export class CommitAiService {
         throw new Error("A IA não retornou uma mensagem de commit.");
       }
 
-      const generatedMessage = this.cleanGeneratedMessage(content);
-      return this.ensureBroadMessage(generatedMessage, diff);
+      return this.finalizeGeneratedMessage(content, groups, isEnglish);
     } finally {
       this.isGenerating.set(false);
     }
@@ -202,115 +210,422 @@ export class CommitAiService {
     return this.webllmPromise;
   }
 
-  private ensureBroadMessage(message: string, context: string): string {
-    if (!context.includes("ALTERACAO AMPLA")) {
-      return message;
+  private buildSystemPrompt(isEnglish: boolean, hasMultipleChanges: boolean): string {
+    if (isEnglish) {
+      if (hasMultipleChanges) {
+        return [
+          "You are a senior software engineer analyzing a commit with MULTIPLE distinct modifications.",
+          "Allowed Conventional Commit types: feat, fix, refactor, perf, style, test, docs, build, ci, chore.",
+          "Rules:",
+          "1. First, write one short line for EACH numbered modification group: `[1] <imperative verb + concrete change in 3 to 7 words>`, `[2] <imperative verb + concrete change in 3 to 7 words>`, etc.",
+          "2. Then, on the final line starting with `COMMIT:`, combine ALL distinct modifications into a single Conventional Commit subject line: `COMMIT: <type>(<scopes>): <change 1>, <change 2> and <change 3>`.",
+          "3. NEVER talk about only 1 modification when there are multiple numbered modifications.",
+          "4. NEVER output vague folder lists such as 'integrates exports, http and ged'. Describe what each change actually does.",
+          "5. Do not mention file extensions (.ts, .rs, .html) or file paths.",
+          "Example output for 3 modifications:",
+          "[1] add PDF document export endpoint",
+          "[2] handle HTTP timeout and token refresh",
+          "[3] fix filter state in export modal",
+          "COMMIT: feat(ged, http, exports): add PDF document export, handle HTTP timeout and fix export modal filter",
+        ].join("\n");
+      }
+
+      return [
+        "You are a senior software engineer writing a single-line Git commit message in Conventional Commits format: <type>(<scope>): <imperative verb> <specific change>.",
+        "Allowed types: feat, fix, refactor, perf, style, test, docs, build, ci, chore.",
+        "Rules:",
+        "1. Read the added (+) and removed (-) code lines and function contexts (@) to understand WHAT behavior, feature, bugfix, or refactoring was done.",
+        "2. Describe the concrete action and purpose of the change.",
+        "3. NEVER output vague folder/module lists such as 'feat(app): integrates exports, http and ged' or 'chore: update files'.",
+        "4. Output ONLY the single commit line in English, with no quotes, no markdown, and no trailing period.",
+      ].join("\n");
     }
 
-    const areasLine = context
-      .split("\n")
-      .find((line) => line.startsWith("AREAS AFETADAS:"));
-    if (!areasLine) {
-      return message;
+    if (hasMultipleChanges) {
+      return [
+        "Você é um engenheiro de software sênior analisando um commit com MÚLTIPLAS modificações distintas.",
+        "Tipos permitidos no Conventional Commits: feat, fix, refactor, perf, style, test, docs, build, ci, chore.",
+        "Regras obrigatórias:",
+        "1. Primeiro, escreva uma linha curta para CADA modificação numerada: `[1] <verbo no imperativo + mudança concreta em 3 a 7 palavras>`, `[2] <verbo no imperativo + mudança concreta em 3 a 7 palavras>`, etc.",
+        "2. Em seguida, na última linha começando com `COMMIT:`, junte TODAS as modificações distintas em uma única linha de commit no padrão Conventional Commits: `COMMIT: <tipo>(<escopos>): <mudança 1>, <mudança 2> e <mudança 3>`.",
+        "3. PROIBIDO falar de apenas 1 modificação quando existem várias modificações numeradas.",
+        "4. PROIBIDO gerar frases vazias que só listam pastas como 'integra exports, http e ged' ou 'atualiza arquivos'. Diga a ação real de cada mudança.",
+        "5. Não cite nomes de arquivos ou extensões (.ts, .rs, .html, .css).",
+        "Exemplo de resposta para 3 modificações:",
+        "[1] adiciona exportação de documentos em PDF",
+        "[2] trata timeout e renovação de token HTTP",
+        "[3] corrige filtro na listagem de exportações",
+        "COMMIT: feat(ged, http, exports): adiciona exportação em PDF, trata timeout HTTP e corrige filtro de exportações",
+      ].join("\n");
     }
 
-    const areas = areasLine
-      .slice("AREAS AFETADAS:".length)
-      .split(",")
-      .map((area) => area.trim())
-      .filter((area) => !["aplicacao", "configuracao"].includes(this.normalize(area)));
-
-    if (areas.length < 2) {
-      return message;
-    }
-
-    const normalizedMessage = this.normalize(message);
-    const mentionedAreas = areas.filter((area) => normalizedMessage.includes(this.normalize(area)));
-    const mentionsFile = /\.(html|ts|css|json|rs|lock)\b/i.test(message);
-
-    if (mentionedAreas.length >= 2 && !mentionsFile) {
-      return message;
-    }
-
-    return this.createBroadFallback(areas);
+    return [
+      "Você é um engenheiro de software sênior escrevendo uma mensagem de commit Git de linha única no padrão Conventional Commits em português: <tipo>(<escopo>): <verbo no imperativo> <mudança concreta>.",
+      "Tipos permitidos: feat, fix, refactor, perf, style, test, docs, build, ci, chore.",
+      "Regras obrigatórias:",
+      "1. Leia as linhas de código adicionadas (+) e removidas (-) e as assinaturas (@) nos trechos do diff para entender QUAL comportamento, funcionalidade, correção ou refatoração foi feita.",
+      "2. Descreva a ação concreta que o código realiza (ex.: qual fluxo, validação, rota, componente, cálculo ou integração foi criado, corrigido ou simplificado).",
+      "3. PROIBIDO gerar frases vazias que apenas listam nomes de pastas/módulos sem explicar o que mudou, como 'feat(app): integra exports, http e ged', 'chore: atualiza arquivos' ou 'ajustes gerais'.",
+      "4. Não cite nomes de arquivos ou extensões (.ts, .rs, .html, .css).",
+      "5. Retorne SOMENTE a linha final da mensagem de commit, sem aspas, sem markdown, sem explicações e sem ponto final.",
+    ].join("\n");
   }
 
-  private createBroadFallback(areas: string[]): string {
-    const labels = areas
-      .map((area) => this.translateArea(area))
-      .filter((area, index, all) => all.indexOf(area) === index)
-      .filter((area) => !["aplicação", "configuração"].includes(area));
-    const hasRepositories = labels.includes("repositórios");
-    const relatedAreas = labels.filter((area) => area !== "repositórios").slice(0, 3);
+  private buildUserPrompt(diff: string, groups: ModificationGroup[], isEnglish: boolean): string {
+    if (groups.length > 1) {
+      const formattedGroups = groups
+        .map(
+          (group, idx) =>
+            `=== MODIFICAÇÃO [${idx + 1}] (escopo: ${group.scope} | ${group.label}) ===\nArquivos: ${group.files.join(", ")}\nCódigo alterado:\n${group.excerpt}`,
+        )
+        .join("\n\n");
 
-    if (hasRepositories && relatedAreas.length > 0) {
-      return `feat(app): amplia gerenciamento de repositórios com ${this.joinList(relatedAreas)}`;
+      if (isEnglish) {
+        return `There are ${groups.length} distinct modifications in this commit. Summarize each one as [1], [2]... and then write the combined COMMIT: line covering all of them:\n\n${formattedGroups}`;
+      }
+
+      return `Existem ${groups.length} modificações distintas neste commit. Resuma cada uma como [1], [2]... e depois escreva a linha final COMMIT: contemplando todas elas na mesma frase:\n\n${formattedGroups}`;
     }
 
-    return `feat(app): integra ${this.joinList(relatedAreas.length > 0 ? relatedAreas : labels.slice(0, 3))}`;
-  }
-
-  private translateArea(area: string): string {
-    switch (this.normalize(area)) {
-      case "branches":
-        return "branches";
-      case "historico":
-      case "history":
-        return "histórico";
-      case "alteracoes e commits":
-      case "changes":
-        return "alterações e commits";
-      case "repositorios":
-      case "repositories":
-        return "repositórios";
-      case "repository":
-        return "repositório";
-      case "navegacao do repositorio":
-        return "navegação do repositório";
-      case "layout e navegacao":
-      case "layout":
-        return "layout e navegação";
-      case "ia local":
-      case "commit ai":
-        return "IA local";
-      case "integracao tauri":
-      case "tauri":
-        return "integração Tauri";
-      case "dialogos":
-      case "dialogs":
-        return "diálogos";
-      case "configuracao":
-        return "configuração";
-      default:
-        return area;
-    }
-  }
-
-  private joinList(items: string[]): string {
-    if (items.length <= 1) {
-      return items[0] || "recursos da aplicação";
+    if (isEnglish) {
+      return `Analyze the staged code changes below and write one specific Conventional Commit line that explains what the code change actually does:\n\n${diff}`;
     }
 
-    return `${items.slice(0, -1).join(", ")} e ${items[items.length - 1]}`;
+    return `Analise os trechos de código alterado abaixo e escreva uma única linha de commit (Conventional Commits) específica que explique o que a mudança realmente faz no sistema:\n\n${diff}`;
   }
 
-  private normalize(value: string): string {
-    return value
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase();
+  private extractModificationGroups(diff: string): ModificationGroup[] {
+    const fileSections = this.parseFileSectionsFromDiff(diff);
+    if (fileSections.length <= 1) {
+      return fileSections;
+    }
+
+    // Primeiro agrupa arquivos irmãos do mesmo componente/módulo imediato
+    // (ex.: foo.component.ts + foo.component.html + foo.component.css)
+    const byComponent = new Map<string, ModificationGroup>();
+    for (const section of fileSections) {
+      const existing = byComponent.get(section.label);
+      if (existing) {
+        existing.files.push(...section.files);
+        if (existing.excerpt.length < 550) {
+          existing.excerpt = `${existing.excerpt}\n${section.excerpt}`.slice(0, 650);
+        }
+      } else {
+        byComponent.set(section.label, { ...section, files: [...section.files] });
+      }
+    }
+
+    const componentGroups = Array.from(byComponent.values());
+    if (componentGroups.length <= 4) {
+      return componentGroups;
+    }
+
+    // Se houver mais de 4 grupos, consolida por escopo/área para manter entre 2 e 4
+    // frentes claras e balanceadas para o modelo local.
+    const byScope = new Map<string, ModificationGroup>();
+    for (const group of componentGroups) {
+      const existing = byScope.get(group.scope);
+      if (existing) {
+        existing.files.push(...group.files);
+        if (!existing.label.includes(group.label)) {
+          existing.label = `${existing.label}, ${group.label}`;
+        }
+        if (existing.excerpt.length < 650) {
+          existing.excerpt = `${existing.excerpt}\n${group.excerpt}`.slice(0, 700);
+        }
+      } else {
+        byScope.set(group.scope, { ...group, files: [...group.files] });
+      }
+    }
+
+    const scopeGroups = Array.from(byScope.values());
+    if (scopeGroups.length >= 2) {
+      return scopeGroups.slice(0, 4);
+    }
+
+    return componentGroups.slice(0, 4);
+  }
+
+  private parseFileSectionsFromDiff(diff: string): ModificationGroup[] {
+    const results: ModificationGroup[] = [];
+
+    // Suporta tanto o formato estruturado do backend (`### caminho\n...`)
+    // quanto o formato bruto do git (`diff --git a/... b/...`).
+    if (diff.includes("\n### ")) {
+      const parts = diff.split("\n### ");
+      for (let i = 1; i < parts.length; i++) {
+        const lines = parts[i].split("\n");
+        const path = lines[0]?.trim() ?? "";
+        if (!path || this.isNoisyFile(path)) {
+          continue;
+        }
+        const excerpt = lines
+          .slice(1)
+          .filter((line) => line.startsWith("@") || line.startsWith("+") || line.startsWith("-"))
+          .slice(0, 12)
+          .join("\n")
+          .slice(0, 500);
+        if (excerpt) {
+          results.push({
+            scope: this.inferScopeFromPath(path),
+            label: this.inferComponentLabel(path),
+            files: [path],
+            excerpt,
+          });
+        }
+      }
+      return results;
+    }
+
+    if (diff.includes("diff --git ")) {
+      const chunks = diff.split(/^diff --git /m);
+      for (const chunk of chunks) {
+        if (!chunk.trim()) {
+          continue;
+        }
+        const lines = chunk.split("\n");
+        const header = lines[0] ?? "";
+        const match = header.match(/\bb\/(.+)$/);
+        const path = (match?.[1] ?? header.split(" ").pop() ?? "").replace(/^"+|"+$/g, "").trim();
+        if (!path || this.isNoisyFile(path)) {
+          continue;
+        }
+
+        const meaningfulLines: string[] = [];
+        for (const line of lines.slice(1)) {
+          if (line.startsWith("@@")) {
+            const ctx = line.split("@@")[2]?.trim();
+            if (ctx) {
+              meaningfulLines.push(`@ ${ctx.slice(0, 100)}`);
+            }
+          } else if (
+            (line.startsWith("+") || line.startsWith("-")) &&
+            !line.startsWith("+++") &&
+            !line.startsWith("---")
+          ) {
+            const body = line.slice(1).trim();
+            if (
+              body.length > 2 &&
+              !body.startsWith("import ") &&
+              !body.startsWith("use ") &&
+              !body.startsWith("//")
+            ) {
+              meaningfulLines.push(`${line[0]}${body.slice(0, 130)}`);
+            }
+          }
+          if (meaningfulLines.length >= 12) {
+            break;
+          }
+        }
+
+        if (meaningfulLines.length > 0) {
+          results.push({
+            scope: this.inferScopeFromPath(path),
+            label: this.inferComponentLabel(path),
+            files: [path],
+            excerpt: meaningfulLines.join("\n").slice(0, 500),
+          });
+        }
+      }
+    }
+
+    return results;
+  }
+
+  private inferScopeFromPath(rawPath: string): string {
+    const generic = new Set([
+      "src",
+      "src-tauri",
+      "app",
+      "lib",
+      "libs",
+      "core",
+      "shared",
+      "common",
+      "components",
+      "pages",
+      "services",
+      "models",
+      "utils",
+      "features",
+      "commands",
+      "workers",
+      "layout",
+      "test",
+      "tests",
+    ]);
+    const parts = rawPath
+      .replace(/\\/g, "/")
+      .toLowerCase()
+      .split("/")
+      .filter((p) => p.length > 0);
+    if (parts.length <= 1) {
+      return "config";
+    }
+    const dirParts = parts.slice(0, -1);
+    const meaningful = dirParts.find((part) => !generic.has(part));
+    if (meaningful) {
+      return meaningful.replace(/^[-_]+|[-_]+$/g, "");
+    }
+    const fileStem = (parts[parts.length - 1] ?? "app").split(".")[0] ?? "app";
+    return fileStem.replace(/^[-_]+|[-_]+$/g, "") || "app";
+  }
+
+  private inferComponentLabel(rawPath: string): string {
+    const normalized = rawPath.replace(/\\/g, "/");
+    const fileName = normalized.split("/").pop() ?? normalized;
+    const stem = fileName
+      .replace(/\.(component|service|model|page|pipe|directive|guard|interceptor|worker|spec|test)\.[^.]+$/i, "")
+      .replace(/\.[^.]+$/, "");
+    const scope = this.inferScopeFromPath(rawPath);
+    return scope && scope !== stem.toLowerCase() ? `${scope}/${stem}` : stem;
+  }
+
+  private isNoisyFile(rawPath: string): boolean {
+    const lower = rawPath.toLowerCase();
+    return (
+      lower.endsWith(".lock") ||
+      lower.endsWith("package-lock.json") ||
+      lower.endsWith("pnpm-lock.yaml") ||
+      lower.endsWith(".min.js") ||
+      lower.endsWith(".min.css") ||
+      lower.endsWith(".map") ||
+      lower.endsWith(".snap")
+    );
   }
 
   private detectWebGpuSupport(): boolean {
     return typeof navigator !== "undefined" && "gpu" in navigator;
   }
 
-  private cleanGeneratedMessage(message: string): string {
-    const firstLine = message
+  private finalizeGeneratedMessage(
+    rawMessage: string,
+    groups: ModificationGroup[],
+    isEnglish: boolean,
+  ): string {
+    const withoutThink = rawMessage.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+    const withoutFences = withoutThink.replace(/```[a-z]*\n?/gi, "").replace(/```/g, "").trim();
+
+    const rawLines = withoutFences
       .split("\n")
       .map((line) => line.trim())
-      .find((line) => line.length > 0);
+      .filter((line) => line.length > 0);
 
-    return (firstLine || message).replace(/^[`"']+|[`"']+$/g, "").trim();
+    // Extrai os resumos parciais `[1] ...`, `[2] ...` quando há múltiplas modificações
+    const bulletItems: string[] = [];
+    for (const line of rawLines) {
+      const match = line.match(/^(?:[-*•]\s*)?\[(\d+)\]\s*(.+)$/);
+      if (match?.[2]) {
+        const cleanedBullet = match[2]
+          .replace(/^[`"':-]+|[`"'.;]+$/g, "")
+          .trim();
+        if (cleanedBullet.length > 3) {
+          bulletItems.push(this.lowercaseFirstChar(cleanedBullet));
+        }
+      }
+    }
+
+    const cleanedLines = rawLines
+      .filter((line) => !/^(?:[-*•]\s*)?\[\d+\]/.test(line))
+      .map((line) =>
+        line
+          .replace(/^[-*•]\s+/, "")
+          .replace(/^(commit|mensagem de commit|commit message|sugest[aã]o|resposta)\s*:\s*/i, "")
+          .replace(/^[`"']+|[`"']+$/g, "")
+          .trim(),
+      )
+      .filter((line) => line.length > 0);
+
+    const conventionalRegex =
+      /^(feat|fix|refactor|docs|test|chore|build|ci|perf|style)(\([^)]+\))?!?:\s+(.+)/i;
+    const matchedLine =
+      cleanedLines.find((line) => conventionalRegex.test(line)) ??
+      cleanedLines[cleanedLines.length - 1] ??
+      rawMessage;
+
+    const normalizedCommit = this.normalizeCommitLine(matchedLine);
+
+    // Se havia múltiplas modificações e o modelo gerou os itens [1], [2]...,
+    // verificamos se a linha COMMIT realmente contemplou mais de 1 mudança.
+    // Caso o modelo tenha repetido apenas o item [1] na linha COMMIT, combinamos
+    // automaticamente os itens distintos que a própria IA resumiu.
+    if (groups.length > 1 && bulletItems.length >= 2) {
+      const uniqueBullets = this.deduplicateBullets(bulletItems);
+      if (uniqueBullets.length >= 2 && !this.commitCoversMultipleBullets(normalizedCommit, uniqueBullets)) {
+        const match = normalizedCommit.match(conventionalRegex);
+        const type = match?.[1]?.toLowerCase() ?? "feat";
+        const distinctScopes = Array.from(new Set(groups.map((g) => g.scope))).slice(0, 3);
+        const scopePart = distinctScopes.length > 0 ? `(${distinctScopes.join(", ")})` : "";
+        const combinedBody = this.joinBulletPhrases(uniqueBullets.slice(0, 3), isEnglish);
+        return `${type}${scopePart}: ${combinedBody}`;
+      }
+    }
+
+    return normalizedCommit;
+  }
+
+  private normalizeCommitLine(line: string): string {
+    const cleaned = line
+      .replace(/^[`"']+|[`"']+$/g, "")
+      .replace(/\.+$/, "")
+      .trim();
+
+    return cleaned.replace(
+      /^((?:feat|fix|refactor|docs|test|chore|build|ci|perf|style)(?:\([^)]+\))?!?:)\s+([A-ZÀ-Ý])/,
+      (_full, prefix: string, firstChar: string) => `${prefix} ${firstChar.toLowerCase()}`,
+    );
+  }
+
+  private deduplicateBullets(bullets: string[]): string[] {
+    const result: string[] = [];
+    for (const item of bullets) {
+      const norm = item.toLowerCase();
+      if (!result.some((existing) => existing.toLowerCase() === norm)) {
+        result.push(item);
+      }
+    }
+    return result;
+  }
+
+  private commitCoversMultipleBullets(commitLine: string, bullets: string[]): boolean {
+    const body = commitLine.replace(/^[^:]+:\s*/, "").toLowerCase();
+    let coveredCount = 0;
+
+    for (const bullet of bullets) {
+      const keywords = bullet
+        .toLowerCase()
+        .split(/\s+/)
+        .map((w) => w.replace(/[^a-zà-ÿ0-9]/gi, ""))
+        .filter((w) => w.length >= 4);
+
+      if (keywords.length === 0) {
+        continue;
+      }
+
+      const hasKeywordMatch = keywords.some((kw) => body.includes(kw));
+      if (hasKeywordMatch) {
+        coveredCount++;
+      }
+    }
+
+    return coveredCount >= 2;
+  }
+
+  private joinBulletPhrases(phrases: string[], isEnglish: boolean): string {
+    if (phrases.length === 0) {
+      return "";
+    }
+    if (phrases.length === 1) {
+      return phrases[0];
+    }
+    const conjunction = isEnglish ? " and " : " e ";
+    return `${phrases.slice(0, -1).join(", ")}${conjunction}${phrases[phrases.length - 1]}`;
+  }
+
+  private lowercaseFirstChar(text: string): string {
+    if (!text) {
+      return text;
+    }
+    return text[0].toLowerCase() + text.slice(1);
   }
 }
