@@ -14,7 +14,16 @@ pub fn run() {
         .runtime(
             // `Vulkan` habilita o backend Vulkan do CEF: sem ele o Chromium não
             // oferece adaptador WebGPU no Linux (a geração de IA usa WebGPU).
-            tauri_runtime_cef::Cef::default().enable_features(["Vulkan"]),
+            {
+            let cef = tauri_runtime_cef::Cef::default().enable_features(["Vulkan"]);
+            #[cfg(target_os = "linux")]
+            let cef = if unsafe { libc::geteuid() } == 0 || std::env::var_os("GITLUNA_NO_SANDBOX").is_some() {
+                cef.sandbox(tauri_runtime_cef::SandboxPolicy::Disabled)
+            } else {
+                cef
+            };
+            cef
+        },
         )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
